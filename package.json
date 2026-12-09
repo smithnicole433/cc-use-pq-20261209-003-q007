@@ -8,7 +8,8 @@
     "start": "node main.js serve",
     "build": "node main.js build",
     "test": "node --test tests/*.test.js",
-    "acceptance": "node verification/browser.js"
+    "acceptance": "node verification/browser.js",
+    "intents": "node verification/intents.js"
   },
   "dependencies":{"rollup":"3.29.5","playwright-core":"1.56.0"}
 }

@@ -1,7 +1,8 @@
-import { conflict, denied, invalid, isFuture, readReason, readRevision, readServiceDay } from '../campus/roster.js';
+import { canEnter, conflict, denied, invalid, isFuture, readIntentId, readReason, readRevision, readServiceDay, roomOf } from '../campus/roster.js';
 import { readSubmission, serviceDates, studentOf, unknown } from '../campus/roster.js';
+import { randomUUID } from 'node:crypto';
 import { handoff } from './handoff.js';
-import { allowBooking, alternatives, bookingInput, inventory, stopInput } from './capacity.js';
+import { allowBooking, alternatives, bookingInput, findReservation, inventory, stopInput } from './capacity.js';
 
 function ticketOf(state, student, id) {
   const ticket = state.tickets.find(item => item.id === id && item.student === student);
@@ -13,6 +14,65 @@ function stopOf(state, id) {
   const stop = state.stops.find(item => item.id === id);
   if (!stop) throw unknown('maintenance', '没有找到此停机单');
   return stop;
+}
+
+function intentOf(state, student, id) {
+  const intent = state.intents.find(item => item.id === id && item.student === student);
+  if (!intent) throw unknown('intent', '没有找到此办理意图');
+  return intent;
+}
+
+function receiptOf(state, student, token) {
+  const receipt = state.receipts[student + '/' + token];
+  if (receipt?.signature.startsWith('["book"')) return receipt;
+  return null;
+}
+
+const intentLabels = {
+  open: '尚未提交，可续办',
+  full: '时段已约满',
+  stopped: '时段正在停机',
+  past: '时段已经开始',
+  unavailable: '时段已不可用',
+  booked: '原操作已经成功',
+  replaced: '选择已被另一处办理替换',
+  abandoned: '办理意图已放弃',
+};
+
+function describeIntent(state, intent, clock) {
+  const room = inventory(state, studentOf(intent.student), intent.day, clock)
+    .find(place => place.id === intent.room);
+  const receipt = receiptOf(state, intent.student, intent.token);
+  const ticket = receipt
+    ? state.tickets.find(item => item.id === receipt.result.ticket.id && item.student === intent.student)
+    : undefined;
+  if (ticket) {
+    return {
+      intent: structuredClone(intent), state: 'booked', label: intentLabels.booked,
+      roomName: room?.name ?? intent.room, ticket: structuredClone(ticket), slot: null,
+    };
+  }
+  if (intent.status === 'abandoned') {
+    return {
+      intent: structuredClone(intent), state: 'abandoned', label: intentLabels.abandoned,
+      roomName: room?.name ?? intent.room, ticket: null, slot: null,
+    };
+  }
+  const replacement = findReservation(state, intent.student, intent.day);
+  if (replacement) {
+    return {
+      intent: structuredClone(intent), state: 'replaced', label: intentLabels.replaced,
+      roomName: room?.name ?? intent.room, ticket: structuredClone(replacement), slot: null,
+    };
+  }
+  const detail = room?.slots.find(item => item.start === intent.start) ?? null;
+  const stateName = !detail ? 'unavailable'
+    : detail.expired ? 'past' : detail.stopped ? 'stopped' : detail.free < 1 ? 'full' : 'open';
+  return {
+    intent: structuredClone(intent), state: stateName, label: intentLabels[stateName],
+    roomName: room?.name ?? intent.room, ticket: null,
+    slot: detail && { free: detail.free, stopped: detail.stopped, expired: detail.expired },
+  };
 }
 
 function history(ticket, type, time, data) {
@@ -78,12 +138,26 @@ export class Desk {
     return this.journal.read(state => state.stops.slice().reverse());
   }
 
+  intents(student) {
+    studentOf(student);
+    return this.journal.read(state => state.intents
+      .filter(intent => intent.student === student)
+      .reverse()
+      .map(intent => describeIntent(state, intent, this.clock)));
+  }
+
+  intent(student, id) {
+    studentOf(student);
+    readIntentId(id);
+    return this.journal.read(state => describeIntent(state, intentOf(state, student, id), this.clock));
+  }
+
   async submit(actor, body, operation, target) {
     const request = readSubmission(body.request);
     const parameters = this.parameters(operation, body);
     const signature = JSON.stringify([operation, target, parameters]);
     const { replayed, previous } = await this.journal.transact(actor, request, signature,
-      state => this.apply(state, actor, operation, target, parameters));
+      state => this.apply(state, actor, operation, target, parameters, request));
     if (previous.signature !== signature) {
       throw conflict('request-conflict', '同一操作编号已用于不同请求');
     }
@@ -97,11 +171,13 @@ export class Desk {
       case 'move': return { revision: readRevision(body.revision), choice: bookingInput(body) };
       case 'stop': return { ...stopInput(body), reason: readReason(body.reason) };
       case 'reopen': return { reason: readReason(body.reason) };
+      case 'open-intent': return { choice: bookingInput(body) };
+      case 'abandon-intent': return {};
       default: throw invalid('operation', '找不到此操作');
     }
   }
 
-  apply(state, actor, operation, target, parameters) {
+  apply(state, actor, operation, target, parameters, request) {
     const time = this.clock().toISOString();
     if (operation === 'stop' || operation === 'reopen') {
       if (actor !== 'staff') throw denied('operator', '请使用运营入口');
@@ -109,8 +185,14 @@ export class Desk {
       return this.#reopen(state, target, parameters, time);
     }
     studentOf(actor);
+    if (operation === 'open-intent') {
+      readServiceDay(parameters.choice.day, this.clock);
+      return this.#openIntent(state, actor, parameters.choice, time);
+    }
+    if (operation === 'abandon-intent') return this.#abandonIntent(state, actor, target, time);
     if (operation === 'book') {
       readServiceDay(parameters.choice.day, this.clock);
+      this.#bindIntentToken(state, actor, request, parameters.choice);
       return this.#book(state, actor, parameters.choice, time);
     }
     const ticket = ticketOf(state, actor, target);
@@ -139,6 +221,49 @@ export class Desk {
     history(ticket, 'book', time, { at: position(ticket) });
     state.tickets.push(ticket);
     return { ticket };
+  }
+
+  #bindIntentToken(state, actor, token, choice) {
+    const intent = state.intents.find(item => item.student === actor && item.token === token);
+    if (!intent) return;
+    const same = intent.room === choice.room && intent.day === choice.day && intent.start === choice.start;
+    if (!same) {
+      throw conflict('request-conflict', '该操作编号属于另一处办理意图，不能替换其选择的时段');
+    }
+  }
+
+  #openIntent(state, actor, choice, time) {
+    const person = studentOf(actor);
+    if (!canEnter(person, roomOf(choice.room))) {
+      throw denied('access', '你的宿舍没有此洗衣间的预约资格');
+    }
+    const slot = inventory(state, person, choice.day, this.clock)
+      .find(place => place.id === choice.room)
+      ?.slots.find(item => item.start === choice.start);
+    if (!slot || slot.expired) throw conflict('past', '预约时段已经开始');
+    if (slot.stopped) throw conflict('stopped', '该时段正在停机');
+    if (slot.free < 1) throw conflict('full', '该时段已无余位');
+    const intent = {
+      id: 'I' + state.nextIntent++, student: actor, status: 'open',
+      token: randomUUID(), created: time, abandoned: null, ...choice,
+    };
+    state.intents.push(intent);
+    return { intent: structuredClone(intent), token: intent.token };
+  }
+
+  #abandonIntent(state, actor, target, time) {
+    readIntentId(target);
+    const intent = intentOf(state, actor, target);
+    if (intent.status === 'abandoned') throw conflict('intent-abandoned', '该办理意图已经放弃');
+    if (receiptOf(state, actor, intent.token)) {
+      throw conflict('intent-booked', '该办理意图已经成交，可在预约票中查看或取消');
+    }
+    if (findReservation(state, actor, intent.day)) {
+      throw conflict('intent-replaced', '该服务日的选择已被另一处办理替换');
+    }
+    intent.status = 'abandoned';
+    intent.abandoned = time;
+    return { intent: structuredClone(intent) };
   }
 
   #stop(state, fields, time) {

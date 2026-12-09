@@ -10,6 +10,21 @@ function fail(message) {
   throw new Error(message);
 }
 
+function auditIntent(intent) {
+  if (!/^I[1-9]\d*$/.test(intent.id) || !positions(intent) ||
+      typeof intent.student !== 'string' ||
+      typeof intent.token !== 'string' || !/^[a-zA-Z0-9-]{8,72}$/.test(intent.token) ||
+      typeof intent.created !== 'string' || !Number.isFinite(Date.parse(intent.created)) ||
+      !['open', 'abandoned'].includes(intent.status)) {
+    fail('办理意图记录不完整');
+  }
+  if (!canEnter(studentOf(intent.student), roomOf(intent.room))) fail('办理意图与用户资格不符');
+  if (intent.abandoned !== null &&
+      (intent.status !== 'abandoned' || !Number.isFinite(Date.parse(intent.abandoned)))) {
+    fail('办理意图放弃记录无效');
+  }
+}
+
 function auditTicket(ticket, stopIndex) {
   if (!/^T[1-9]\d*$/.test(ticket.id) || !statuses.has(ticket.status) || !positions(ticket) ||
       !Array.isArray(ticket.history) || ticket.history.length === 0 ||
@@ -84,6 +99,8 @@ function roomsContain(id) {
 export function verifyState(state) {
   const stops = new Map();
   const unavailable = new Set();
+  const intents = new Map();
+  const openTokens = new Set();
   for (const stop of state.stops) {
     auditStop(stop);
     if (stops.has(stop.id) || indexOf(stop.id, 'M') >= state.nextStop) fail('停机单编号重复或倒退');
@@ -93,6 +110,16 @@ export function verifyState(state) {
       const key = [stop.room, stop.day, start].join('/');
       if (unavailable.has(key)) fail('有效停机单重叠');
       unavailable.add(key);
+    }
+  }
+
+  for (const intent of state.intents) {
+    auditIntent(intent);
+    if (intents.has(intent.id) || indexOf(intent.id, 'I') >= state.nextIntent) fail('办理意图编号重复或倒退');
+    intents.set(intent.id, intent);
+    if (intent.status === 'open') {
+      if (openTokens.has(intent.token)) fail('办理意图操作编号重复');
+      openTokens.add(intent.token);
     }
   }
 

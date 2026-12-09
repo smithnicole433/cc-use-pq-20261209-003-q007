@@ -1,11 +1,13 @@
 const panel = document.querySelector('#task-panel');
 const directory = document.querySelector('#directory');
+const alertBox = document.querySelector('#intent-alerts');
 const message = document.querySelector('#page-message');
 const person = document.body.dataset.person;
 const day = document.querySelector('#day').value;
 const nav = document.querySelector('nav');
 const features = {
   book: () => import('./reserve.js'),
+  intent: () => import('./intent.js'),
   tickets: () => import('./receipts.js'),
   staff: () => import('./maintenance.js'),
   shift: () => import('./shift.js'),
@@ -44,6 +46,10 @@ function localApi(signal) {
     tickets: () => read(root + '/tickets'),
     ticket: ticket => read(root + '/tickets/' + encodeURIComponent(ticket)),
     book: (choice, token) => post(root + '/book', choice, token),
+    openIntent: (choice, token) => post(root + '/intents', choice, token),
+    intents: () => read(root + '/intents'),
+    intent: intent => read(root + '/intents/' + encodeURIComponent(intent)),
+    abandonIntent: (intent, token) => post(root + '/intents/' + encodeURIComponent(intent), {}, token),
     cancel: (ticket, revision, token) => post(root + '/cancel/' + encodeURIComponent(ticket), { revision }, token),
     move: (ticket, revision, choice, token) => post(root + '/move/' + encodeURIComponent(ticket), { revision, ...choice }, token),
     maintenance: () => read(staff),
@@ -55,7 +61,9 @@ function localApi(signal) {
 }
 
 function go(section, args) {
-  const id = section === 'tickets' && args?.ticket ? 'tickets/' + args.ticket : section;
+  const id = args?.ticket ? 'tickets/' + args.ticket
+    : args?.intent ? 'intent/' + args.intent
+    : section;
   if (location.hash !== '#' + id) history.pushState(null, '', '#' + id);
   return render(section, args);
 }
@@ -68,13 +76,60 @@ async function availability(api, active) {
     for (const slot of room.slots) {
       const control = article.querySelector('[data-start="' + slot.start + '"]');
       control.disabled = !room.eligible || slot.free < 1;
-      control.previousElementSibling.textContent = slot.expired ? '已开始'
-        : slot.stopped ? '停机' : slot.free ? '余 ' + slot.free + ' 台' : '已约满';
+      control.previousElementSibling.textContent =
+        slot.expired ? '已开始' : slot.stopped ? '停机' : slot.free ? '余 ' + slot.free + ' 台' : '已约满';
     }
   }
   changed = false;
 }
 
+async function refreshAlerts(api, active) {
+  let records;
+  try {
+    records = await api.intents();
+  } catch {
+    return;
+  }
+  if (!active()) return;
+  alertBox.replaceChildren();
+  for (const item of records) {
+    if (item.state === 'abandoned') continue;
+    const d = item.intent;
+    const card = document.createElement('p');
+    card.className = 'intent-card';
+    card.dataset.intent = d.id;
+    const span = document.createElement('span');
+    span.textContent = '续办 ' + d.id + ' ' + item.roomName + ' ' + d.day + ' ' +
+      d.start + ' ' + item.label;
+    card.innerHTML = '<button type="button" class="primary" data-act="resume">续办</button>' +
+      (item.state === 'open' || item.state === 'full' || item.state === 'stopped' ||
+       item.state === 'past' || item.state === 'unavailable'
+        ? '<button type="button" data-act="leave">放弃</button>' : '');
+    card.prepend(span);
+    alertBox.append(card);
+  }
+}
+
+alertBox.addEventListener('click', async event => {
+  const control = event.target.closest('button[data-act]');
+  const card = event.target.closest('.intent-card');
+  if (!control || !card) return;
+  const id = card.dataset.intent;
+  if (control.dataset.act === 'resume') return go('intent', { intent: id });
+  control.disabled = true;
+  const signal = activeController.signal;
+  try {
+    await localApi(signal).abandonIntent(id, crypto.randomUUID());
+    changed = true;
+    await refreshAlerts(localApi(signal), () => !signal.aborted);
+  } catch (error) {
+    control.disabled = false;
+    const note = document.createElement('p');
+    note.role = 'alert';
+    note.textContent = error.message || '放弃失败';
+    card.append(note);
+  }
+});
 async function render(section = 'availability', args = {}) {
   activeController?.abort();
   activeController = new AbortController();
@@ -92,10 +147,12 @@ async function render(section = 'availability', args = {}) {
   panel.hidden = showDirectory;
   panel.dataset.state = 'loading';
   panel.replaceChildren();
+  alertBox.replaceChildren();
   message.textContent = showDirectory && !changed ? '' : '正在加载';
   try {
     if (showDirectory) {
       if (changed) await availability(api, active);
+      if (active()) await refreshAlerts(api, active);
     } else {
       const module = await features[section]();
       if (!active()) return;
@@ -112,18 +169,19 @@ async function render(section = 'availability', args = {}) {
     performance.mark('campus:' + section + ':ready');
   } catch (error) {
     if (!active()) return;
-    const failure = document.createElement('p');
-    failure.textContent = error.message;
-    failure.setAttribute('role', 'alert');
-    message.replaceChildren(failure);
+    message.replaceChildren(Object.assign(document.createElement('p'), {
+      textContent: error.message, role: 'alert',
+    }));
     panel.dataset.state = 'error';
   }
 }
 
 function fromHash() {
-  const match = location.hash.match(/^#(tickets|staff|shift)(?:\/(T\d+))?$/);
-  if (match) render(match[1], { ticket: match[2] });
-  else render('availability');
+  const hash = location.hash;
+  const intentMatch = hash.match(/^#intent\/(I\d+)$/);
+  if (intentMatch) return render('intent', { intent: intentMatch[1] });
+  const match = hash.match(/^#(tickets|staff|shift)(?:\/(T\d+))?$/);
+  return match ? render(match[1], { ticket: match[2] }) : render('availability');
 }
 
 nav.addEventListener('click', event => {

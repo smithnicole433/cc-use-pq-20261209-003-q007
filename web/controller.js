@@ -62,6 +62,21 @@ async function studentResource(desk, request, response, url, person, name, targe
     method(request, response, 'GET');
     return sendJson(response, 200, target ? desk.ticket(person, target) : desk.tickets(person));
   }
+  if (name === 'intents') {
+    if (!target) {
+      if (request.method === 'GET') return sendJson(response, 200, desk.intents(person));
+      method(request, response, 'POST');
+      const opened = await desk.submit(person, await body(request), 'open-intent');
+      return sendJson(response, opened.replayed ? 200 : 201, opened);
+    }
+    if (/^I\d+$/.test(target)) {
+      if (request.method === 'GET') return sendJson(response, 200, desk.intent(person, target));
+      method(request, response, 'POST');
+      const abandoned = await desk.submit(person, await body(request), 'abandon-intent', target);
+      return sendJson(response, 200, abandoned);
+    }
+    throw unknown('route', '此页面不存在');
+  }
   if (['book', 'move', 'cancel'].includes(name) && Boolean(target) === (name !== 'book')) {
     method(request, response, 'POST');
     const change = await desk.submit(person, await body(request), name, target);
@@ -104,6 +119,10 @@ export async function createCampusServer(desk, assets, logger = console) {
         };
         const current = request.headers['if-none-match'] === asset.tag;
         return respond(response, current ? 304 : 200, current ? '' : asset.contents, 'text/javascript', headers);
+      }
+      const intentRoute = url.pathname.match(/^\/api\/residents\/([a-z]+)\/(intents)(?:\/(I\d+))?$/);
+      if (intentRoute) {
+        return await studentResource(desk, request, response, url, ...intentRoute.slice(1));
       }
       const student = url.pathname.match(/^\/api\/residents\/([a-z]+)\/([a-z]+)(?:\/(T\d+))?$/);
       if (student) return await studentResource(desk, request, response, url, ...student.slice(1));

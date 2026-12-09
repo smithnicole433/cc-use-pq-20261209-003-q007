@@ -161,3 +161,86 @@ test('构建破损在启动阶段被发现，不发布错误的资源正文', as
   await writeFile(join(assetPath, 'split', receipts.name), 'export {};');
   await assert.rejects(openCampusAssets(assetPath), /资源清单与文件不符/);
 });
+
+test('办理意图可跨终端登记、续办成交并显式放弃，普通入口不受影响', async t => {
+  const { get, post } = await launch(t);
+  const intentUrl = '/api/residents/lin/intents';
+  const opened = await checkStatus(await post(intentUrl, {
+    ...morning, request: 'http-intent-open-1',
+  }), 201);
+  assert.equal(opened.intent.id, 'I1');
+  assert.equal(opened.intent.status, 'open');
+  assert.ok(opened.token);
+  // 另一台终端只做读取，能看到尚未提交的意图
+  const list = await checkStatus(await get(intentUrl), 200);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].state, 'open');
+  assert.equal(list[0].roomName, '北苑洗衣间');
+  const one = await checkStatus(await get(intentUrl + '/I1'), 200);
+  assert.equal(one.state, 'open');
+  assert.equal(one.slot.free, 2);
+  // 用意图自带编号成交，跨终端再读即得到已办结果
+  const booked = await checkStatus(await post(endpoint + 'book', {
+    ...morning, request: opened.token,
+  }), 201);
+  assert.equal(booked.ticket.id, 'T1');
+  const after = await checkStatus(await get(intentUrl + '/I1'), 200);
+  assert.equal(after.state, 'booked');
+  assert.equal(after.ticket.id, 'T1');
+  // 已成交意图不能放弃，预约票与查余位入口仍可正常使用
+  const giveUp = await checkStatus(await post(intentUrl + '/I1', { request: 'http-intent-giveup-1' }), 409);
+  assert.equal(giveUp.code, 'intent-booked');
+  const tickets = await checkStatus(await get(endpoint + 'tickets'), 200);
+  assert.equal(tickets[0].id, 'T1');
+  const slots = await checkStatus(await get(endpoint + 'availability?day=' + date), 200);
+  assert.equal(slots.rooms[0].slots[0].free, 1);
+});
+
+test('不同地点是两个独立意图，借用他人意图编号会被 request-conflict 拒绝', async t => {
+  const { get, post } = await launch(t);
+  const intentUrl = '/api/residents/lin/intents';
+  const north = await checkStatus(await post(intentUrl, {
+    ...morning, request: 'http-intent-open-2',
+  }), 201);
+  const commons = await checkStatus(await post(intentUrl, {
+    room: 'commons', day: date, start: '18:00', request: 'http-intent-open-3',
+  }), 201);
+  assert.notEqual(north.token, commons.token);
+  // 拿北苑意图的编号去提交活动中心，拒绝且不影响北苑意图
+  const stolen = await checkStatus(await post(endpoint + 'book', {
+    room: 'commons', day: date, start: '18:00', request: north.token,
+  }), 409);
+  assert.equal(stolen.code, 'request-conflict');
+  const untouched = await checkStatus(await get(intentUrl + '/' + north.intent.id), 200);
+  assert.equal(untouched.state, 'open');
+  assert.equal(untouched.intent.room, 'north');
+  // 活动中心意图正常成交后，北苑意图读到“选择已被替换”
+  await checkStatus(await post(endpoint + 'book', {
+    room: 'commons', day: date, start: '18:00', request: commons.token,
+  }), 201);
+  const replaced = await checkStatus(await get(intentUrl + '/' + north.intent.id), 200);
+  assert.equal(replaced.state, 'replaced');
+  assert.equal(replaced.ticket.id, 'T1');
+});
+
+test('未成交意图可放弃后重新预约，意图编号有格式和归属校验', async t => {
+  const { get, post } = await launch(t);
+  const intentUrl = '/api/residents/lin/intents';
+  const opened = await checkStatus(await post(intentUrl, {
+    ...morning, request: 'http-intent-open-4',
+  }), 201);
+  const abandoned = await checkStatus(
+    await post(intentUrl + '/' + opened.intent.id, { request: 'http-intent-giveup-2' }), 200);
+  assert.equal(abandoned.intent.status, 'abandoned');
+  const detail = await checkStatus(await get(intentUrl + '/' + opened.intent.id), 200);
+  assert.equal(detail.state, 'abandoned');
+  // 放弃后当日仍可重新登记并成交
+  const again = await checkStatus(await post(intentUrl, {
+    ...morning, request: 'http-intent-open-5',
+  }), 201);
+  assert.equal(again.intent.id, 'I2');
+  await checkStatus(await post(endpoint + 'book', { ...morning, request: again.token }), 201);
+  // 路径与归属校验
+  assert.equal((await checkStatus(await get('/api/residents/he/intents/' + opened.intent.id), 404)).code, 'intent');
+  assert.equal((await checkStatus(await get(intentUrl + '/T1'), 404)).code, 'route');
+});

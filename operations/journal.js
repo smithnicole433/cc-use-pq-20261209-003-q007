@@ -4,7 +4,10 @@ import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 function initial() {
-  return { schema: 1, generation: 0, nextTicket: 1, nextStop: 1, tickets: [], stops: [], receipts: {} };
+  return {
+    schema: 1, generation: 0, nextTicket: 1, nextStop: 1, nextIntent: 1,
+    tickets: [], stops: [], intents: [], receipts: {},
+  };
 }
 
 function validate(snapshot) {
@@ -12,7 +15,9 @@ function validate(snapshot) {
       !Number.isSafeInteger(snapshot.generation) || snapshot.generation < 0 ||
       !Number.isSafeInteger(snapshot.nextTicket) || snapshot.nextTicket < 1 ||
       !Number.isSafeInteger(snapshot.nextStop) || snapshot.nextStop < 1 ||
+      !Number.isSafeInteger(snapshot.nextIntent) || snapshot.nextIntent < 1 ||
       !Array.isArray(snapshot.tickets) || !Array.isArray(snapshot.stops) ||
+      !Array.isArray(snapshot.intents) ||
       !snapshot.receipts || typeof snapshot.receipts !== 'object' || Array.isArray(snapshot.receipts)) {
     throw new Error('无法读取预约档案格式');
   }

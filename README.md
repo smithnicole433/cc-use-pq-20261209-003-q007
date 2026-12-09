@@ -7,9 +7,10 @@
 项目使用 Node.js 22.23.4、Rollup 3.29.5、Playwright Core 1.56.0。启动及测试使用锁定的已安装依赖。
 
 - `npm start` 监听 `http://127.0.0.1:4173`。首次构建保存在 `build/`。
-- `npm test` 验证资格与容量、并发时的预约规则、重复提交、交班及档案读回。
+- `npm test` 验证资格与容量、并发时的预约规则、重复提交、办理意图续办、交班及档案读回。
 - `npm run build` 生成整包与按需包。使用 `/?delivery=full` 对照整包页面。
 - `npm run acceptance` 在真实 Chromium 的移动视口、冷缓存及约 650 Kib/s 下行工况下，核对两种包的首屏脚本传输、布局偏移和同一预约、停机、改约、交班流程。默认使用镜像内 Chromium 1194，可用 `CHROMIUM_EXECUTABLE` 指定可执行文件。
+- `npm run intents` 用本地合成身份在真实 Chromium 中开两个独立会话，对比“离线前请求已抵达”和“请求从未提交”造成的差别，并核对不同地点的独立意图、时段不可用的辨别与放弃改约。
 
 `CAMPUS_STATE` 可指定档案路径，默认 `.state/journal.json`。一个本地进程负责一个档案文件。此工作台仅监听本机回环地址，使用虚构学生和运营入口，身份选择仅供演示。
 
@@ -19,11 +20,22 @@
 
 同一时段的停机不能重叠。停机会取消该时段的容量并将原有预约转为待安置。恢复重新开放余位，原票保持待安置，学生可查看同日可选时段并按当前票面改约。票号和历史记录保留，旧票面操作返回当前版本。若重发同一操作编号和请求，则返回原回执。
 
+## 跨终端续办（办理意图）
+
+学生在余位页点“预约”即登记一条办理意图，意图带有服务端发放的稳定票用编号，并随档案落盘。手机断网后换另一台终端打开同一工作台，可在查余位入口看到未办结的意图并按同一办理意图续办，无需重新选择时段：
+
+- 意图状态按当前档案即时推导：`open`（尚未提交）、`booked`（原操作已成功并产生票，另一台终端直接读到已办结果）、`replaced`（同一服务日的选择已被另一处办理成交替换）、`full`/`stopped`/`past`/`unavailable`（选中的时段已不可用）、`abandoned`（已显式放弃）。
+- 成交只认意图自带的票用编号。借用某意图的编号提交另一地点会被 `request-conflict` 拒绝，自动重发无法替换另一台终端正在确认的时段；不同地点始终是两个独立意图。
+- 任意一处成交后，另一处再确认只会读到同一张票或获知选择已被替换，不会重复发票。
+- 学生可显式放弃没有成交的意图，放弃不发票、不占容量，随后可从原查余位入口预约其他时段。
+- 冷开按需目录时只传输一个 8 KiB 以内的入口脚本，意图详情等代码按需加载；普通查余位与预约票入口始终可用。
+
 ## 服务接口
 
 - `GET /api/residents/<身份>/availability?day=<服务日>` 提供资格、状态及余位。
 - `GET /api/residents/<身份>/tickets` 返回个人票据，附加 `/<票号>` 可读历史与替代时段。
 - `POST /api/residents/<身份>/book` 接受 `request`、`room`、`day`、`start`。
+- `GET /api/residents/<身份>/intents` 列办理意图（含推导状态），`POST` 同路径以 `request`、`room`、`day`、`start` 登记意图；`/api/residents/<身份>/intents/<意图号>` 可读取单条，或带 `request` 提交以放弃未成交意图。
 - `POST /api/residents/<身份>/move/<票号>` 在预约字段上增加当前 `revision`。取消使用 `POST /api/residents/<身份>/cancel/<票号>`，只提交 `request` 和 `revision`。
 - `GET /api/maintenance` 查停机单。向同一路径提交 `request`、`room`、`day`、`starts`、`reason` 登记停机；向 `/api/maintenance/<停机号>` 提交 `request`、`reason` 恢复。
 - `GET /api/handoff?day=<服务日>` 查询交班数据。下载路径为 `/api/handoff/export?day=<服务日>`。

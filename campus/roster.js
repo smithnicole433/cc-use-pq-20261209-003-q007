@@ -126,3 +126,10 @@ export function readSubmission(value) {
   }
   return value;
 }
+
+export function readIntentId(value) {
+  if (typeof value !== 'string' || !/^I[1-9]\d*$/.test(value)) {
+    throw invalid('intent', '请提供有效的办理意图编号');
+  }
+  return value;
+}

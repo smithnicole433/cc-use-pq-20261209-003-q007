@@ -69,6 +69,7 @@ export function document({ data, dates, mode }) {
   </form>
   <p id="page-message" class="feedback" role="status"></p>
   <section id="directory" aria-labelledby="availability-title">
+    <div id="intent-alerts" class="intent-alerts"></div>
     <div class="intro">
       <h1 id="availability-title">查找可约时段</h1>
       <p>每日可保留一张待使用的预约票。停机后的改约可在预约票内办理。</p>
